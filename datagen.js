@@ -124,12 +124,59 @@ function generate3x2Data(nSamples = 100, trainRatio = 0.75, normalize = true, no
 	return { training, test };
 }
 
+/**
+ * Generates noisy sensor readings and their clean shared signal
+ *
+ * @param {number} nSamples - Total number of samples (default 50)
+ * @param {number} dim - Number of readings in each sensor vector (default 2)
+ * @param {number} seqLen - Number of sensors in each sample (default 3)
+ * @param {number} trainRatio - Fraction of samples for training (default 0.75)
+ * @param {boolean} normalize - Whether clean readings are in [0,1] or [0,10] (default true)
+ * @param {number} noiseRange - Maximum sensor noise amplitude ± (default 0.05)
+ * @returns {Object} An object containing training and test arrays of { input, target }
+ */
+function generateSequenceData(nSamples = 50, dim = 2, seqLen = 3, trainRatio = 0.75, normalize = true, noiseRange = 0.05){
+	const nTrain = Math.floor(nSamples * trainRatio);
+	const nTest = nSamples - nTrain;
+	const signalRange = normalize ? 1 : 10;
+
+	function generateSamples(count){
+		const samples = [];
+
+		for(let s = 0; s < count; s++){
+			const input = new Array(dim * seqLen);
+			const target = new Array(dim * seqLen);
+
+			for(let i = 0; i < dim; i++){
+				const cleanReading = Math.random() * signalRange;
+				for(let j = 0; j < seqLen; j++){
+					const index = i * seqLen + j;
+					const noise = (Math.random() * 2 * noiseRange) - noiseRange;
+					input[index] = cleanReading + noise;
+					target[index] = cleanReading;
+				}
+			}
+
+			samples.push({ input, target });
+		}
+
+		return samples;
+	}
+
+	return {
+		training: generateSamples(nTrain),
+		test: generateSamples(nTest)
+	};
+}
+
 function generateData(type){
 	switch(type){
 		case '2x1':
 			return generate2x1Data;
 		case '3x2':
 			return generate3x2Data;
+		case 'sequence':
+			return generateSequenceData;
 		default:
 			throw new Error(`Unknown data type: ${type}`);
 	}
@@ -159,7 +206,7 @@ if(require.main === module){
 }else{
 	module.exports = {
 		generate2x1Data,
-		generate3x2Data
-	}
+		generate3x2Data,
+		generateSequenceData
+	};
 }
-

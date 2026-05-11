@@ -35,8 +35,8 @@ function Reflectron(dim){
 
         /**
          * Forward pass: The "Reflexive" transformation
-         * @param {DualMatrix} x - The input column vector (dim x 1)
-         * @returns {DualMatrix} The contextualized output (dim x 1)
+         * @param {DualArray} x - The input matrix (dim x seqLen)
+         * @returns {DualArray} The contextualized output (dim x seqLen)
          */
         forward: {
             value: function(x){
@@ -44,9 +44,9 @@ function Reflectron(dim){
                 const K = kLayer.forward(x);
                 const V = vLayer.forward(x);
 
-                const score = Q.transpose().multiply(K).map(v => v.mul(squelch));
+                const score = Perceptron.SOFTMAX(Q.transpose().mul(K).map(v => v.mul(squelch)));
 
-                const attended = V.multiply(score);
+                const attended = V.mul(score);
 
                 const delta = outLayer.forward(attended);
                 return x.add(delta);

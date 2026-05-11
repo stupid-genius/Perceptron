@@ -1,6 +1,6 @@
 const Logger = require('log-ng');
 const path = require('node:path');
-const { DualNumber, DualMatrix } = require('./Dual.js');
+const { DualNumber, DualMatrix, DualArray } = require('./Dual.js');
 
 const logger = new Logger(path.basename(__filename));
 
@@ -15,10 +15,10 @@ function Layer(numInputs, numOutputs){
 		return new Layer(...arguments);
 	}
 
-	const weights = DualMatrix(numOutputs, numInputs, new Float64Array(numOutputs * numInputs).map(() => {
+	const weights = DualArray(numOutputs, numInputs, new Float64Array(numOutputs * numInputs).map(() => {
 		return Math.random() * 2 - 1;
 	}));
-	const bias = DualMatrix(numOutputs, 1, new Float64Array(numOutputs).map(() => {
+	const bias = DualArray(numOutputs, 1, new Float64Array(numOutputs).map(() => {
 		return Math.random() * 2 - 1;
 	}));
 
@@ -51,12 +51,20 @@ function Layer(numInputs, numOutputs){
 		},
 		/**
 		 * Forward pass through the layer
-		 * @param {DualMatrix} inputVector - The input column vector (numInputs x 1)
-		 * @returns {DualMatrix} The output column vector (numOutputs x 1)
+		 * @param {DualArray} inputVector - The input matrix (numInputs x seqLen)
+		 * @returns {DualArray} The output matrix (numOutputs x seqLen)
 		 */
 		forward: {
 			value: function(inputVector){
-				return weights.multiply(inputVector).add(bias).map(this.activation);
+				// return weights.mul(inputVector).add(bias).map(this.activation);
+				const preActivation = weights.mul(inputVector).add(bias);
+				if(typeof this.activation === 'object' && this.activation.f && this.activation.df){
+					return preActivation.map(this.activation);
+				}
+				if(typeof this.activation === 'function'){
+					return this.activation(preActivation);
+				}
+				throw new Error('Activation function must be a function or an object with f and df properties');
 			}
 		},
 		numInputs: {
@@ -168,17 +176,25 @@ function Perceptron(schema = [2, 1]){
 		},
 		/**
 		 * Forward pass through all layers
-		 * @param {...number} args - Input features
-		 * @returns {DualMatrix} The output column vector (numOutputs x 1)
+		 * @param {...number|DualArray} args - Input features or a DualArray/Array2D sequence
+		 * @returns {DualArray} The output matrix (numOutputs x seqLen)
 		 */
 		forward: {
-
 			value: function(...args){
-				const inputData = new Float64Array(schema[0]);
-				for(let i = 0; i < schema[0]; ++i){
-					inputData[i] = args[i] ?? 0;
+				let current;
+				
+				if(args.length === 1 && args[0] instanceof DualArray){
+					current = args[0];
+				}else if(args.length === 1 && args[0].dimensions){
+					current = DualArray(args[0].dimensions[0], args[0].dimensions[1], args[0].data);
+				}else{
+					const rawFeatures = (args.length === 1 && Array.isArray(args[0])) ? args[0] : args;
+					const inputData = new Float64Array(schema[0]);
+					for(let i = 0; i < schema[0]; ++i){
+						inputData[i] = rawFeatures[i] ?? 0;
+					}
+					current = DualArray(schema[0], 1, inputData);
 				}
-				let current = DualMatrix(schema[0], 1, inputData);
 
 				for(const layer of layers){
 					current = layer.forward(current);
@@ -309,23 +325,67 @@ Object.defineProperties(Perceptron, {
 	},
 	SOFTMAX: {
 		value: function(x){
-			const max = Math.max(...x.real.data);
-			const exps = x.real.data.map(v => Math.exp(v - max));
+			const [m, n] = x.dimensions;
+			const outReal = new Float64Array(m * n);
 
-			const sumExps = exps.reduce((a, b) => a + b, 0);
-			const out = DualMatrix(x.dimensions[0], 1, new Float64Array(exps.map(e => e / sumExps)));
-			out.backward = () => {
-				for(let i = 0; i < x.dimensions[0]; ++i){
-					let gradSum = 0;
-					for(let j = 0; j < x.dimensions[0]; ++j){
-						const s_i = out[i][0].real;
-						const s_j = out[j][0].real;
-						const gradContribution = (i === j ? s_i * (1 - s_i) : -s_i * s_j) * out.grad.data[j];
-						gradSum += gradContribution;
+			if(n === 1){
+				const max = Math.max(...x.real.data);
+				let sum = 0;
+				for(let i = 0; i < m; ++i){
+					const e = Math.exp(x.real.data[i] - max);
+					outReal[i] = e;
+					sum += e;
+				}
+				for(let i = 0; i < m; ++i){
+					outReal[i] /= sum;
+				}
+			}else{
+				for(let i = 0; i < m; ++i){
+					let max = -Infinity;
+					for(let j = 0; j < n; ++j){
+						if(x.real.data[i * n + j] > max){
+							max = x.real.data[i * n + j];
+						}
 					}
-					x.grad.data[i] += gradSum;
+					let sum = 0;
+					for(let j = 0; j < n; ++j){
+						const e = Math.exp(x.real.data[i * n + j] - max);
+						outReal[i * n + j] = e;
+						sum += e;
+					}
+					for(let j = 0; j < n; ++j){
+						outReal[i * n + j] /= sum;
+					}
+				}
+			}
+
+			const construct = (x instanceof DualArray) ? DualArray : DualMatrix;
+			const out = construct(m, n, outReal);
+
+			out.backward = () => {
+				if(n === 1){
+					let dot = 0;
+					for(let i = 0; i < m; ++i){
+						dot += out.grad.data[i] * out.real.data[i];
+					}
+					for(let i = 0; i < m; ++i){
+						x.grad.data[i] += out.real.data[i] * (out.grad.data[i] - dot);
+					}
+				}else{
+					for(let i = 0; i < m; ++i){
+						let dot = 0;
+						for(let j = 0; j < n; ++j){
+							const idx = i * n + j;
+							dot += out.grad.data[idx] * out.real.data[idx];
+						}
+						for(let j = 0; j < n; ++j){
+							const idx = i * n + j;
+							x.grad.data[idx] += out.real.data[idx] * (out.grad.data[idx] - dot);
+						}
+					}
 				}
 			};
+
 			out.parents.push(x);
 			return out;
 		}
@@ -335,43 +395,73 @@ Object.defineProperties(Perceptron, {
 	MSE: {
 		value: (yPred, yTarget) => {
 			let totalLoss = DualNumber(0);
-			const numOutputs = yPred.dimensions[0];
+			const [numOutputs, seqLen] = yPred.dimensions;
 			for(let i = 0; i < numOutputs; ++i){
-				const pred = yPred[i][0];
-				const target = Array.isArray(yTarget) ? yTarget[i] : (typeof yTarget === 'number' ? yTarget : yTarget.data[i]);
-				const diff = pred.sub(target);
-				totalLoss = totalLoss.add(diff.mul(diff).mul(0.5));
+				for(let j = 0; j < seqLen; ++j){
+					const pred = yPred[i][j];
+					let target;
+					if(yTarget && yTarget.dimensions){
+						const [mO, nO] = yTarget.dimensions;
+						target = yTarget.real ? yTarget.real.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)] : yTarget.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)];
+					}else if(Array.isArray(yTarget)){
+						target = Array.isArray(yTarget[0]) ? yTarget[i][j] : yTarget[i];
+					}else{
+						target = typeof yTarget === 'number' ? yTarget : yTarget.data[i];
+					}
+					const diff = pred.sub(target);
+					totalLoss = totalLoss.add(diff.mul(diff).mul(0.5));
+				}
 			}
-			return totalLoss.div(numOutputs);
+			return totalLoss.div(numOutputs * seqLen);
 		}
 	},
 	MAE: {
 		value: (yPred, yTarget) => {
 			let totalLoss = DualNumber(0);
-			const numOutputs = yPred.dimensions[0];
+			const [numOutputs, seqLen] = yPred.dimensions;
 			for(let i = 0; i < numOutputs; ++i){
-				const pred = yPred[i][0];
-				const target = Array.isArray(yTarget) ? yTarget[i] : (typeof yTarget === 'number' ? yTarget : yTarget.data[i]);
-				totalLoss = totalLoss.add(pred.sub(target).abs());
+				for(let j = 0; j < seqLen; ++j){
+					const pred = yPred[i][j];
+					let target;
+					if(yTarget && yTarget.dimensions){
+						const [mO, nO] = yTarget.dimensions;
+						target = yTarget.real ? yTarget.real.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)] : yTarget.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)];
+					}else if(Array.isArray(yTarget)){
+						target = Array.isArray(yTarget[0]) ? yTarget[i][j] : yTarget[i];
+					}else{
+						target = typeof yTarget === 'number' ? yTarget : yTarget.data[i];
+					}
+					totalLoss = totalLoss.add(pred.sub(target).abs());
+				}
 			}
-			return totalLoss.div(numOutputs);
+			return totalLoss.div(numOutputs * seqLen);
 		}
 	},
 	HUBER: {
 		value: (yPred, yTarget, delta = 1.0) => {
 			let totalLoss = DualNumber(0);
-			const numOutputs = yPred.dimensions[0];
+			const [numOutputs, seqLen] = yPred.dimensions;
 			for(let i = 0; i < numOutputs; ++i){
-				const pred = yPred[i][0];
-				const target = Array.isArray(yTarget) ? yTarget[i] : (typeof yTarget === 'number' ? yTarget : yTarget.data[i]);
-				const diff = pred.sub(target);
-				const absDiff = diff.abs();
-				const quadratic = absDiff.min(delta);
-				const linear = absDiff.sub(quadratic);
-				const loss = quadratic.mul(quadratic).mul(0.5).add(linear.mul(delta));
-				totalLoss = totalLoss.add(loss);
+				for(let j = 0; j < seqLen; ++j){
+					const pred = yPred[i][j];
+					let target;
+					if(yTarget && yTarget.dimensions){
+						const [mO, nO] = yTarget.dimensions;
+						target = yTarget.real ? yTarget.real.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)] : yTarget.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)];
+					}else if(Array.isArray(yTarget)){
+						target = Array.isArray(yTarget[0]) ? yTarget[i][j] : yTarget[i];
+					}else{
+						target = typeof yTarget === 'number' ? yTarget : yTarget.data[i];
+					}
+					const diff = pred.sub(target);
+					const absDiff = diff.abs();
+					const quadratic = absDiff.min(delta);
+					const linear = absDiff.sub(quadratic);
+					const loss = quadratic.mul(quadratic).mul(0.5).add(linear.mul(delta));
+					totalLoss = totalLoss.add(loss);
+				}
 			}
-			return totalLoss.div(numOutputs);
+			return totalLoss.div(numOutputs * seqLen);
 		}
 	},
 	CROSS_ENTROPY: {
@@ -381,23 +471,33 @@ Object.defineProperties(Perceptron, {
 		 */
 		value: (yPred, yTarget) => {
 			let totalLoss = DualNumber(0);
-			const numOutputs = yPred.dimensions[0];
+			const [numOutputs, seqLen] = yPred.dimensions;
 			const one = DualNumber(1, 0);
 			const epsilon = 1e-7;
 			for(let i = 0; i < numOutputs; ++i){
-				const pred = yPred[i][0];
-				const target = Array.isArray(yTarget) ? yTarget[i] : (typeof yTarget === 'number' ? yTarget : yTarget.data[i]);
+				for(let j = 0; j < seqLen; ++j){
+					const pred = yPred[i][j];
+					let target;
+					if(yTarget && yTarget.dimensions){
+						const [mO, nO] = yTarget.dimensions;
+						target = yTarget.real ? yTarget.real.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)] : yTarget.data[(mO === 1 ? 0 : i) * nO + (nO === 1 ? 0 : j)];
+					}else if(Array.isArray(yTarget)){
+						target = Array.isArray(yTarget[0]) ? yTarget[i][j] : yTarget[i];
+					}else{
+						target = typeof yTarget === 'number' ? yTarget : yTarget.data[i];
+					}
 
-				const targetDN = typeof target === 'number' ? DualNumber(target) : target;
+					const targetDN = typeof target === 'number' ? DualNumber(target) : target;
 
-				// Clamping prediction to [epsilon, 1 - epsilon] for stability
-				const safePred = pred.max(epsilon).min(1 - epsilon);
-				const logYPred = safePred.log();
-				const logOneMinusYPred = one.sub(safePred).log();
-				const loss = targetDN.mul(logYPred).add(one.sub(targetDN).mul(logOneMinusYPred)).mul(-1);
-				totalLoss = totalLoss.add(loss);
+					// Clamping prediction to [epsilon, 1 - epsilon] for stability
+					const safePred = pred.max(epsilon).min(1 - epsilon);
+					const logYPred = safePred.log();
+					const logOneMinusYPred = one.sub(safePred).log();
+					const loss = targetDN.mul(logYPred).add(one.sub(targetDN).mul(logOneMinusYPred)).mul(-1);
+					totalLoss = totalLoss.add(loss);
+				}
 			}
-			return totalLoss.div(numOutputs);
+			return totalLoss.div(numOutputs * seqLen);
 		}
 	}
 });
